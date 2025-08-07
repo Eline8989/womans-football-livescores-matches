@@ -1,0 +1,149 @@
+
+from flask import Flask, render_template, jsonify
+from flask_socketio import SocketIO, emit
+import requests
+import sqlite3
+import os
+import eventlet
+from datetime import datetime
+
+eventlet.monkey_patch()
+
+app = Flask(__name__)
+socketio = SocketIO(app)
+
+API_KEY = "e5fa272fe7537fcaeec025f406001211"
+HEADERS = {
+    "x-apisports-key": API_KEY
+}
+
+DB_PATH = "scores.db"
+
+WOMENS_LEAGUE_IDS = {
+    194: "WSL",
+    144: "NWSL",
+    218: "Arkema",
+    219: "Liga F",
+    220: "Serie A Femminile",
+    221: "Frauen-Bundesliga",
+    222: "Eredivisie Vrouwen"
+}
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS match_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT,
+                league TEXT,
+                home_team TEXT,
+                away_team TEXT,
+                home_goals INTEGER,
+                away_goals INTEGER
+            )
+        ''')
+
+def fetch_live_matches():
+    url = "https://v3.football.api-sports.io/fixtures?live=all"
+    response = requests.get(url, headers=HEADERS)
+    if response.status_code != 200:
+        return []
+    data = response.json().get("response", [])
+    matches = []
+    for match in data:
+        if match["league"]["id"] not in WOMENS_LEAGUE_IDS:
+            continue
+        league_name = WOMENS_LEAGUE_IDS[match["league"]["id"]]
+        home = match["teams"]["home"]
+        away = match["teams"]["away"]
+        goals = match["goals"]
+        matches.append({
+            "league": league_name,
+            "home": home["name"],
+            "away": away["name"],
+            "home_goals": goals["home"],
+            "away_goals": goals["away"],
+            "time": match["fixture"]["status"]["elapsed"],
+            "home_logo": home["logo"],
+            "away_logo": away["logo"]
+        })
+    return matches
+
+def save_history(matches):
+    timestamp = datetime.utcnow().isoformat()
+    with sqlite3.connect(DB_PATH) as conn:
+        for match in matches:
+            conn.execute('''
+                INSERT INTO match_history (timestamp, league, home_team, away_team, home_goals, away_goals)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', (timestamp, match["league"], match["home"], match["away"], match["home_goals"], match["away_goals"]))
+
+def fetch_upcoming_schedule():
+    fixtures = []
+    for league_id, league_name in WOMENS_LEAGUE_IDS.items():
+        url = f"https://v3.football.api-sports.io/fixtures?league={league_id}&season=2025"
+        response = requests.get(url, headers=HEADERS)
+        if response.status_code != 200:
+            continue
+        for match in response.json().get("response", []):
+            fixture = match["fixture"]
+            teams = match["teams"]
+            fixtures.append({
+                "league": league_name,
+                "date": fixture["date"].split("T")[0],
+                "time": fixture["date"].split("T")[1][:5],
+                "home": teams["home"]["name"],
+                "away": teams["away"]["name"]
+            })
+    return fixtures
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/schedule")
+def schedule():
+    return render_template("schedule.html")
+
+@app.route("/history")
+def history():
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute("SELECT * FROM match_history ORDER BY timestamp DESC LIMIT 100").fetchall()
+    return render_template("history.html", matches=rows)
+
+@app.route("/api/schedule")
+def api_schedule():
+    return jsonify(fetch_upcoming_schedule())
+
+@socketio.on("connect")
+def handle_connect():
+    matches = fetch_live_matches()
+    emit("scores", matches)
+
+def background_thread():
+    while True:
+        socketio.sleep(30)
+        matches = fetch_live_matches()
+        save_history(matches)
+        socketio.emit("scores", matches)
+
+if __name__ == "__main__":
+    init_db()
+    socketio.start_background_task(target=background_thread)
+    socketio.run(app, debug=True)
+
+
+services:
+  - type: web
+    name: womens-football-scores
+    runtime: python
+    buildCommand: ""
+    startCommand: python app.py
+    envVars:
+      - key: PORT
+        value: 10000
+
+flask
+flask-socketio
+requests
+eventlet
